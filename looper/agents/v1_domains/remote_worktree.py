@@ -238,8 +238,10 @@ async def run(
                 worktree_key=arguments.get("worktree_key"),
             )
         if op_id == "remote_worktree.port_forward_stop":
-            await rw_service.require_remote_preview_enabled()
-            return await mgr.stop(str(arguments["forward_id"]))
+            forward_id = str(arguments["forward_id"])
+            if not mgr.has_forward(forward_id):
+                await rw_service.require_remote_preview_enabled()
+            return await mgr.stop(forward_id)
         if op_id == "remote_worktree.port_forward_list":
             await rw_service.require_remote_preview_enabled()
             return {

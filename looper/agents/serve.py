@@ -1602,7 +1602,7 @@ async def _run_agent_system_watched(
     bot_collab_outbox_reconciler: _BotCollabOutboxReconciler | None = None
     automation_engine: AutomationEngine | None = None
     lazy_starters: list[asyncio.Task[Any]] = []
-    explorers = consults = end_explorers = proxy_checks = channel_checks = None
+    explorers = consults = end_explorers = stop_port_forwards_task_ended = proxy_checks = channel_checks = None
 
     def prepare_stop(sig: int, *, during_startup: bool) -> None:
         nonlocal mode, shutdown_timer
@@ -1655,6 +1655,8 @@ async def _run_agent_system_watched(
                 await control.close(handover=True)
         if end_explorers in task_rows.task_ended_listeners:
             task_rows.task_ended_listeners.remove(end_explorers)
+        if stop_port_forwards_task_ended in task_rows.task_ended_listeners:
+            task_rows.task_ended_listeners.remove(stop_port_forwards_task_ended)
         logger.info("shutting down agent system...")
         await cancel_tasks(delayed_carry_on)
         await cancel_tasks(lazy_starters)
@@ -1698,6 +1700,11 @@ async def _run_agent_system_watched(
         for runner_supervisor in runner_supervisors:
             await runner_supervisor.stop()
         try:
+            from . import remote_worktree as _remote_worktree
+            await _remote_worktree.get_port_forward_manager().shutdown()
+        except Exception:
+            logger.warning("remote port forward shutdown failed", exc_info=True)
+        try:
             from . import credential_broker as _credential_broker
             await _credential_broker.stop_global_broker()
         except Exception:
@@ -1732,6 +1739,11 @@ async def _run_agent_system_watched(
 
         await stop_recording_and_channel_checks(proxy_checks, channel_checks)
         await optional_capabilities.shutdown_browser_runtime()
+        try:
+            from . import remote_worktree as _remote_worktree
+            await _remote_worktree.get_port_forward_manager().shutdown()
+        except Exception:
+            logger.warning("remote port forward shutdown failed during startup cleanup", exc_info=True)
         await cancel_tasks([manifest_prewarm, runtime_warm, dsh_warm, grok_warm, *lazy_starters])
         try:
             await default_warm_pool().close_all()
@@ -2335,8 +2347,18 @@ async def _run_agent_system_watched(
                 else:
                     await on_ended(task_id)
 
+            async def _stop_port_forwards_task_ended(task_id: str) -> None:
+                from . import remote_worktree as _remote_worktree
+
+                await _remote_worktree.get_port_forward_manager().stop_for_task(task_id)
+
+            from . import remote_worktree as _remote_worktree
+
+            _remote_worktree.get_port_forward_manager().reopen()
+            stop_port_forwards_task_ended = _stop_port_forwards_task_ended
             task_rows.task_ended_listeners.append(end_explorers)
             task_rows.task_ended_listeners.append(_notify_live_workers_task_ended)
+            task_rows.task_ended_listeners.append(stop_port_forwards_task_ended)
             worker_pool.room_ops = room_ops
             for candidate in scan.candidates:
                 if candidate.grant:

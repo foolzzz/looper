@@ -369,12 +369,15 @@ async def resolve_worktree_root(
     )
 
 
-async def _run_git_readonly(
+async def _run_git_readonly_bounded(
     repo_root: Path,
     *args: str,
     timeout: float = GIT_COMMAND_TIMEOUT_SECONDS,
-) -> tuple[int, bytes, bytes]:
-    """Execute a strictly read-only git command through ``git_safe.spawn`` with ``GIT_OPTIONAL_LOCKS=0``."""
+    max_stdout_bytes: int | None = None,
+    max_stderr_bytes: int | None = 16384,
+    stop_on_limit: bool = True,
+) -> tuple[int, bytes, bytes, int, bool]:
+    """Execute a strictly read-only git command through ``git_safe.spawn`` with bounded streaming and cancel cleanup."""
     try:
         proc = await git_safe.spawn(
             repo_root,
@@ -398,13 +401,14 @@ async def _run_git_readonly(
         ) from None
 
     try:
-        async with asyncio.timeout(timeout):
-            stdout, stderr = await proc.communicate()
+        rc, stdout, stderr, total_stdout, truncated = await git_safe.communicate_bounded(
+            proc,
+            timeout=timeout,
+            max_stdout_bytes=max_stdout_bytes,
+            max_stderr_bytes=max_stderr_bytes,
+            stop_on_limit=stop_on_limit,
+        )
     except TimeoutError:
-        with contextlib.suppress(ProcessLookupError):
-            proc.kill()
-        with contextlib.suppress(Exception):
-            await proc.communicate()
         raise PublicOpError(
             ErrorCode.UNAVAILABLE,
             "git diff command timed out",
@@ -420,7 +424,23 @@ async def _run_git_readonly(
             details={"reason": "repository_refused", "git_safe_reason": exc.reason},
         ) from None
 
-    return int(proc.returncode or 0), stdout or b"", stderr or b""
+    return rc, stdout, stderr, total_stdout, truncated
+
+
+async def _run_git_readonly(
+    repo_root: Path,
+    *args: str,
+    timeout: float = GIT_COMMAND_TIMEOUT_SECONDS,
+) -> tuple[int, bytes, bytes]:
+    """Execute a strictly read-only git command through ``git_safe.spawn`` with ``GIT_OPTIONAL_LOCKS=0``."""
+    rc, stdout, stderr, _total, _truncated = await _run_git_readonly_bounded(
+        repo_root,
+        *args,
+        timeout=timeout,
+        max_stdout_bytes=None,
+        max_stderr_bytes=None,
+    )
+    return rc, stdout, stderr
 
 
 async def _validate_base_ref(repo_root: Path, base_ref: str | None) -> str | None:
@@ -681,6 +701,8 @@ def parse_unified_hunks(patch_text: str) -> tuple[list[dict[str, Any]], int, int
     current_hunk: dict[str, Any] | None = None
     old_line = 0
     new_line = 0
+    old_rem = 0
+    new_rem = 0
     additions = 0
     deletions = 0
 
@@ -694,6 +716,8 @@ def parse_unified_hunks(patch_text: str) -> tuple[list[dict[str, Any]], int, int
                 new_count = int(m.group(4)) if m.group(4) is not None else 1
                 old_line = old_start
                 new_line = new_start
+                old_rem = old_count
+                new_rem = new_count
                 current_hunk = {
                     "header": raw_line,
                     "old_start": old_start,
@@ -705,9 +729,9 @@ def parse_unified_hunks(patch_text: str) -> tuple[list[dict[str, Any]], int, int
                 hunks.append(current_hunk)
             continue
 
-        if current_hunk is None:
+        if current_hunk is None or (old_rem <= 0 and new_rem <= 0):
             continue
-        if raw_line.startswith("+") and not raw_line.startswith("+++"):
+        if raw_line.startswith("+"):
             additions += 1
             current_hunk["lines"].append({
                 "kind": "add",
@@ -716,7 +740,8 @@ def parse_unified_hunks(patch_text: str) -> tuple[list[dict[str, Any]], int, int
                 "text": raw_line[1:],
             })
             new_line += 1
-        elif raw_line.startswith("-") and not raw_line.startswith("---"):
+            new_rem = max(0, new_rem - 1)
+        elif raw_line.startswith("-"):
             deletions += 1
             current_hunk["lines"].append({
                 "kind": "del",
@@ -725,6 +750,7 @@ def parse_unified_hunks(patch_text: str) -> tuple[list[dict[str, Any]], int, int
                 "text": raw_line[1:],
             })
             old_line += 1
+            old_rem = max(0, old_rem - 1)
         elif raw_line.startswith(" "):
             current_hunk["lines"].append({
                 "kind": "context",
@@ -734,6 +760,8 @@ def parse_unified_hunks(patch_text: str) -> tuple[list[dict[str, Any]], int, int
             })
             old_line += 1
             new_line += 1
+            old_rem = max(0, old_rem - 1)
+            new_rem = max(0, new_rem - 1)
         elif raw_line.startswith("\\"):
             # "\ No newline at end of file"
             continue
@@ -809,7 +837,7 @@ async def get_file_patch(
             "hunks": [],
         }
 
-    # Fetch unified diff.
+    # Fetch unified diff with streaming 512 KiB bound.
     diff_args = ["diff", f"--unified={ctx}", "--no-ext-diff", "--no-color", "--no-renames"]
     if diff_target:
         diff_args.append(diff_target)
@@ -817,8 +845,13 @@ async def get_file_patch(
         diff_args.append("--cached")
     diff_args.extend(["--", clean_path])
 
-    rc_d, out_d, _ = await _run_git_readonly(repo_root, *diff_args)
-    if rc_d != 0:
+    rc_d, out_d, _, total_diff_bytes, diff_truncated = await _run_git_readonly_bounded(
+        repo_root,
+        *diff_args,
+        max_stdout_bytes=MAX_FILE_PATCH_BYTES,
+        stop_on_limit=True,
+    )
+    if not diff_truncated and rc_d != 0:
         raise PublicOpError(
             ErrorCode.UNAVAILABLE,
             "git diff failed for file",
@@ -826,9 +859,9 @@ async def get_file_patch(
         )
 
     status = "modified"
-    truncated = False
-    truncation_reason: str | None = None
-    byte_size = len(out_d)
+    truncated = bool(diff_truncated)
+    truncation_reason: str | None = "size_limit_exceeded" if diff_truncated else None
+    byte_size = total_diff_bytes
     patch_text = ""
 
     if out_d:
@@ -865,11 +898,24 @@ async def get_file_patch(
             truncation_reason = "size_limit_exceeded"
         hunks, additions, deletions = parse_unified_hunks(patch_text)
     else:
-        # Might be an untracked file on disk.
-        full_path = repo_root / clean_path
-        is_reg, is_bin, file_trunc, total_size, content_text = await asyncio.to_thread(
-            _read_untracked_bounded_sync, full_path
+        # Empty diff: verify via git status whether the file is genuinely untracked
+        # (a clean tracked file reverted to match base_ref/HEAD must report "unchanged").
+        rc_st, out_st, _ = await _run_git_readonly(
+            repo_root, "status", "--porcelain=v1", "-z", "-uall", "--", clean_path
         )
+        is_untracked = False
+        if rc_st == 0 and out_st:
+            for entry in _parse_porcelain_z(out_st):
+                if entry["path"] == clean_path and entry["status"] == "untracked":
+                    is_untracked = True
+                    break
+        full_path = repo_root / clean_path
+        if is_untracked:
+            is_reg, is_bin, file_trunc, total_size, content_text = await asyncio.to_thread(
+                _read_untracked_bounded_sync, full_path
+            )
+        else:
+            is_reg, is_bin, file_trunc, total_size, content_text = False, False, False, 0, ""
         if is_reg:
             byte_size = total_size
             status = "untracked"

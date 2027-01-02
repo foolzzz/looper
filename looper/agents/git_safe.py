@@ -1398,3 +1398,126 @@ async def spawn(directory: str | Path, *args: str, extra_env: Mapping[str, str] 
         _record_kills(process)
     process.git_safe = (directory, inspection)  # for recheck_async, once the caller has the command's result
     return process
+
+
+async def terminate_process(
+    proc: asyncio.subprocess.Process,
+    *,
+    kill_wait_seconds: float = 2.0,
+) -> None:
+    """Terminate and reap a single child process (without killing a shared process group)."""
+    if proc.returncode is None:
+        with contextlib.suppress(ProcessLookupError, OSError):
+            proc.kill()
+    wait_fn = getattr(proc, "wait", None)
+    if callable(wait_fn):
+        try:
+            async with asyncio.timeout(max(0.1, float(kill_wait_seconds))):
+                await wait_fn()
+        except (TimeoutError, Exception):
+            pass
+
+
+async def communicate_bounded(
+    proc: asyncio.subprocess.Process,
+    *,
+    timeout: float,
+    max_stdout_bytes: int | None = None,
+    max_stderr_bytes: int | None = None,
+    stop_on_limit: bool = True,
+    chunk_size: int = 65536,
+) -> tuple[int, bytes, bytes, int, bool]:
+    """Read stdout/stderr from ``proc`` with timeout, cancellation cleanup, and optional byte caps.
+
+    Returns ``(returncode, stdout_bytes, stderr_bytes, total_stdout_bytes, stdout_truncated)``.
+    On ``TimeoutError`` or ``asyncio.CancelledError``, terminates and reaps ``proc`` before re-raising.
+    """
+    stdout_stream = getattr(proc, "stdout", None)
+    stderr_stream = getattr(proc, "stderr", None)
+    can_stream = (
+        (stdout_stream is None or callable(getattr(stdout_stream, "read", None)))
+        and (stderr_stream is None or callable(getattr(stderr_stream, "read", None)))
+        and (stdout_stream is not None or stderr_stream is not None)
+    )
+
+    if not can_stream or (max_stdout_bytes is None and max_stderr_bytes is None):
+        try:
+            async with asyncio.timeout(timeout):
+                out_raw, err_raw = await proc.communicate()
+        except BaseException:
+            await terminate_process(proc)
+            if proc.returncode is None:
+                with contextlib.suppress(Exception):
+                    async with asyncio.timeout(1.0):
+                        await proc.communicate()
+            raise
+        out_bytes = out_raw or b""
+        err_bytes = err_raw or b""
+        total_stdout = len(out_bytes)
+        truncated = False
+        if max_stdout_bytes is not None and total_stdout > max_stdout_bytes:
+            out_bytes = out_bytes[:max_stdout_bytes]
+            truncated = True
+        if max_stderr_bytes is not None and len(err_bytes) > max_stderr_bytes:
+            err_bytes = err_bytes[:max_stderr_bytes]
+        return int(proc.returncode or 0), out_bytes, err_bytes, total_stdout, truncated
+
+    stdout_buf = bytearray()
+    stderr_buf = bytearray()
+    total_stdout = 0
+    stdout_truncated = False
+
+    async def _drain_stdout() -> None:
+        nonlocal total_stdout, stdout_truncated
+        if stdout_stream is None:
+            return
+        while True:
+            chunk = await stdout_stream.read(chunk_size)
+            if not chunk:
+                break
+            total_stdout += len(chunk)
+            if max_stdout_bytes is None:
+                stdout_buf.extend(chunk)
+            else:
+                remaining = max_stdout_bytes - len(stdout_buf)
+                if remaining > 0:
+                    stdout_buf.extend(chunk[:remaining])
+                if total_stdout > max_stdout_bytes:
+                    stdout_truncated = True
+                    if stop_on_limit:
+                        with contextlib.suppress(ProcessLookupError, OSError):
+                            proc.kill()
+                        break
+
+    async def _drain_stderr() -> None:
+        if stderr_stream is None:
+            return
+        while True:
+            chunk = await stderr_stream.read(chunk_size)
+            if not chunk:
+                break
+            if max_stderr_bytes is None:
+                stderr_buf.extend(chunk)
+            else:
+                remaining = max_stderr_bytes - len(stderr_buf)
+                if remaining > 0:
+                    stderr_buf.extend(chunk[:remaining])
+
+    out_task = asyncio.create_task(_drain_stdout())
+    err_task = asyncio.create_task(_drain_stderr())
+    try:
+        async with asyncio.timeout(timeout):
+            await asyncio.gather(out_task, err_task)
+            wait_fn = getattr(proc, "wait", None)
+            if callable(wait_fn):
+                await wait_fn()
+    except BaseException:
+        for task in (out_task, err_task):
+            if not task.done():
+                task.cancel()
+        with contextlib.suppress(BaseException):
+            await asyncio.gather(out_task, err_task, return_exceptions=True)
+        await terminate_process(proc)
+        raise
+
+    return int(proc.returncode or 0), bytes(stdout_buf), bytes(stderr_buf), total_stdout, stdout_truncated

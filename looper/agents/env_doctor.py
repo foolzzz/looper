@@ -77,6 +77,12 @@ async def _default_probe_runner(
     except TimeoutError:
         timed_out = True
         out_bytes, err_bytes = await workspace_hooks._terminate_subprocess_group(proc)
+    except BaseException:
+        try:
+            await workspace_hooks._terminate_subprocess_group(proc)
+        except Exception:
+            pass
+        raise
 
     stdout = workspace_hooks._truncate(out_bytes.decode("utf-8", errors="replace"), 8000)
     stderr = workspace_hooks._truncate(err_bytes.decode("utf-8", errors="replace"), 8000)

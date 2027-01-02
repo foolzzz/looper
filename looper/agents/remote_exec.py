@@ -472,7 +472,14 @@ class SshReverseTunnel:
             except TimeoutError:
                 self.allocated_remote_port = bind_port
                 return bind_port, "", False
-            err_bytes = await proc.stderr.read()
+            except BaseException:
+                await self.close()
+                raise
+            try:
+                err_bytes = await proc.stderr.read()
+            except BaseException:
+                await self.close()
+                raise
             detail = err_bytes.decode("utf-8", errors="replace").strip()
             await self.close()
             return None, detail[:300], bool(SSH_PORT_CONFLICT_RE.search(detail))
@@ -500,6 +507,9 @@ class SshReverseTunnel:
                 f"SSH reverse tunnel to {self.ssh_host} timed out waiting for remote port allocation",
                 code="tunnel_timeout",
             ) from None
+        except BaseException:
+            await self.close()
+            raise
 
         await self.close()
         detail = "; ".join(stderr_lines[-3:])[:300]
@@ -578,6 +588,12 @@ class SshReverseTunnel:
         except TimeoutError:
             timed_out = True
             out_bytes, err_bytes = await workspace_hooks._terminate_subprocess_group(proc)
+        except BaseException:
+            try:
+                await workspace_hooks._terminate_subprocess_group(proc)
+            except Exception:
+                pass
+            raise
 
         rtt_ms = max(0, int((time.monotonic() - started) * 1000))
         stdout = out_bytes.decode("utf-8", errors="replace")
@@ -635,7 +651,11 @@ class SshReverseTunnel:
             await workspace_hooks._terminate_subprocess_group(proc)
 
     async def __aenter__(self) -> SshReverseTunnel:
-        await self.start()
+        try:
+            await self.start()
+        except BaseException:
+            await self.close()
+            raise
         return self
 
     async def __aexit__(self, exc_type, exc, tb) -> None:
@@ -816,6 +836,9 @@ async def cleanup_remote_git_worktree(
         timeout_seconds=max(5, int(timeout_seconds)),
         transport=transport,
     )
+    from . import remote_worktree as _remote_worktree
+
+    await _remote_worktree.get_port_forward_manager().stop_for_worktree_path(validated_wt)
     return {
         "ok": res.ok,
         "remote_worktree_path": validated_wt,
