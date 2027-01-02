@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import contextlib
+from dataclasses import dataclass
 from datetime import datetime, timezone
 import fcntl
 import logging
@@ -26,6 +27,47 @@ from ...db.connection import init_pool
 
 logger = logging.getLogger(__name__)
 
+NORMAL_SERVER_GRACE_S = 25.0
+NORMAL_SINK_CLOSE_S = 10.0
+NORMAL_POOL_CLOSE_S = 5.0
+NORMAL_WATCHDOG_SLACK_S = 2.0
+ORPHAN_SERVER_GRACE_S = 2.0
+ORPHAN_SINK_CLOSE_S = 2.0
+ORPHAN_POOL_CLOSE_S = 0.5
+ORPHAN_WATCHDOG_BACKSTOP_S = 5.0
+
+
+@dataclass(frozen=True)
+class ShutdownTimeouts:
+    server_grace_s: float
+    sink_close_s: float
+    pool_close_s: float
+    backstop_s: float
+
+
+def shutdown_timeouts(stop_reason: str) -> ShutdownTimeouts:
+    """Return coordinated drain and watchdog budgets for orphan vs graceful exits."""
+    if stop_reason == "owner_disappeared":
+        return ShutdownTimeouts(
+            server_grace_s=ORPHAN_SERVER_GRACE_S,
+            sink_close_s=ORPHAN_SINK_CLOSE_S,
+            pool_close_s=ORPHAN_POOL_CLOSE_S,
+            backstop_s=ORPHAN_WATCHDOG_BACKSTOP_S,
+        )
+    backstop_s = (
+        NORMAL_SERVER_GRACE_S
+        + proxy.PROXY_SHUTDOWN_CLEANUP_SECONDS
+        + NORMAL_SINK_CLOSE_S
+        + NORMAL_POOL_CLOSE_S
+        + NORMAL_WATCHDOG_SLACK_S
+    )
+    return ShutdownTimeouts(
+        server_grace_s=NORMAL_SERVER_GRACE_S,
+        sink_close_s=NORMAL_SINK_CLOSE_S,
+        pool_close_s=NORMAL_POOL_CLOSE_S,
+        backstop_s=backstop_s,
+    )
+
 
 async def _serve(args, dsn):
     root = args.runtime_root
@@ -33,7 +75,14 @@ async def _serve(args, dsn):
     state_path = root / STATE_FILE
     sink = writer.DbSink(None)
     instance = secrets.token_urlsafe(16)
-    server = proxy.Proxy(root, sink=sink, port=args.port, instance=instance)
+    server = proxy.Proxy(
+        root,
+        sink=sink,
+        port=args.port,
+        instance=instance,
+        read_idle_s=getattr(args, "read_idle_s", proxy.DEFAULT_READ_IDLE_S),
+        write_idle_s=getattr(args, "write_idle_s", proxy.DEFAULT_WRITE_IDLE_S),
+    )
     # Routes held by running agents pin this endpoint. A bind failure must leave
     # the state intact so the controller can retry the same port on its next tick.
     port = await server.start()
@@ -43,11 +92,18 @@ async def _serve(args, dsn):
                            "code_sha256": code, "config_sha256": control.config_sha256(code, dsn),
                            "route_format": ROUTE_FORMAT, "started_at": datetime.now(timezone.utc).isoformat()})
     stopped = asyncio.Event()
+    stop_reason = "signal"
     loop = asyncio.get_running_loop()
+
+    def request_stop(reason: str) -> None:
+        nonlocal stop_reason
+        if not stopped.is_set():
+            stop_reason = reason
+            stopped.set()
 
     def stop_signal(sig):
         logger.info("request recording proxy stopping: signal=%s", sig.name)
-        stopped.set()
+        request_stop("signal")
 
     for sig in (signal.SIGTERM, signal.SIGINT):
         loop.add_signal_handler(sig, lambda sig=sig: stop_signal(sig))
@@ -75,7 +131,7 @@ async def _serve(args, dsn):
                             "mode=%s owner_pid=%s original_parent=%s current_parent=%s",
                             owner.get("mode") if owner else None, owner.get("pid") if owner else None,
                             parent, os.getppid())
-                stopped.set()
+                request_stop("owner_disappeared")
                 return
             try:
                 await asyncio.wait_for(stopped.wait(), 1)
@@ -111,13 +167,13 @@ async def _serve(args, dsn):
             state = read_json(state_path)
             if not state or state.get("instance") != instance:
                 logger.info("request recording proxy stopping: state removed or replaced")
-                stopped.set()
+                request_stop("state_replaced")
             requests = server.stats["requests"]
             if requests != count:
                 last_request, count = time.monotonic(), requests
             if time.monotonic() - last_request >= 24 * 60 * 60:
                 logger.info("request recording proxy stopping: idle for 24 hours")
-                stopped.set()
+                request_stop("idle")
 
     connection_task = asyncio.create_task(connect())
     writer_task = asyncio.create_task(sink.run(recover=True))
@@ -131,19 +187,21 @@ async def _serve(args, dsn):
     try:
         await stopped.wait()
     finally:
-        # Parent death has no controller left to escalate a stuck stream or database drain.
-        backstop = loop.call_later(5, force_exit)
+        timeouts = shutdown_timeouts(stop_reason)
+        # Keep the watchdog strictly beyond the drain + sink flush budget for graceful
+        # exits, while preserving a fast backstop when the owning controller disappeared.
+        backstop = loop.call_later(timeouts.backstop_s, force_exit)
         connection_task.cancel()
         watch_task.cancel()
         owner_task.cancel()
         await asyncio.gather(connection_task, watch_task, owner_task, return_exceptions=True)
-        await server.close(grace_s=30)
-        await sink.close(timeout=10)
+        await server.close(grace_s=timeouts.server_grace_s)
+        await sink.close(timeout=timeouts.sink_close_s)
         writer_task.cancel()
         await asyncio.gather(writer_task, return_exceptions=True)
         if sink.pool is not None:
             with contextlib.suppress(asyncio.TimeoutError):
-                await asyncio.wait_for(sink.pool.close(), 5)
+                await asyncio.wait_for(sink.pool.close(), timeouts.pool_close_s)
         backstop.cancel()
 
 
@@ -152,9 +210,16 @@ def main(argv=None):
     parser.add_argument("--runtime-root", required=True, type=Path)
     parser.add_argument("--port", type=int, default=0)
     parser.add_argument("--check-interval", type=float, default=60)
+    parser.add_argument("--read-idle-s", type=float, default=proxy.DEFAULT_READ_IDLE_S)
+    parser.add_argument("--write-idle-s", type=float, default=proxy.DEFAULT_WRITE_IDLE_S)
     args = parser.parse_args(argv)
-    if args.check_interval <= 0 or not 0 <= args.port < 65536:
-        parser.error("check interval must be positive and port must be between 0 and 65535")
+    if (
+        args.check_interval <= 0
+        or not 0 <= args.port < 65536
+        or args.read_idle_s <= 0
+        or args.write_idle_s <= 0
+    ):
+        parser.error("intervals and timeouts must be positive and port must be between 0 and 65535")
     dsn = sys.stdin.readline().rstrip("\r\n")
     directory = args.runtime_root / LOCK_FILE.parent
     directory.mkdir(mode=0o700, parents=True, exist_ok=True)

@@ -700,6 +700,7 @@ class WarmAcpPool:
         self._init_failures: dict[WarmProcessKey, tuple[int, float]] = {}
         self._init_key_generation: dict[WarmProcessKey, int] = {}
         self._direct_in_flight = 0
+        self._cleanup_tasks: set[asyncio.Task[Any]] = set()
         # Observability counters.
         self._hits = 0
         self._misses = 0
@@ -1013,6 +1014,20 @@ class WarmAcpPool:
         self._init_priming[key] = task
         return task
 
+    def _schedule_terminate(
+        self,
+        handles: Sequence[WarmAcpHandle | WarmInitializedHandle],
+    ) -> asyncio.Task[None]:
+        items = list(handles)
+
+        async def _cleanup() -> None:
+            await asyncio.gather(*(_terminate_handle(item) for item in items), return_exceptions=True)
+
+        task = asyncio.get_running_loop().create_task(_cleanup(), name="warm-acp-cleanup")
+        self._cleanup_tasks.add(task)
+        task.add_done_callback(self._cleanup_tasks.discard)
+        return task
+
     async def adopt_initialized(
         self,
         key: WarmProcessKey,
@@ -1049,7 +1064,9 @@ class WarmAcpPool:
 
         if stale:
             self._evicted += len(stale)
-            await asyncio.gather(*(_terminate_handle(item) for item in stale), return_exceptions=True)
+            cleanup_task = self._schedule_terminate(stale)
+            if chosen is None:
+                await asyncio.shield(cleanup_task)
 
         return chosen
 
@@ -1069,6 +1086,8 @@ class WarmAcpPool:
             if handles:
                 self._evicted += len(handles)
                 await asyncio.gather(*(_terminate_handle(h) for h in handles), return_exceptions=True)
+            if self._cleanup_tasks:
+                await asyncio.gather(*list(self._cleanup_tasks), return_exceptions=True)
             return len(handles)
 
         self._init_key_generation[key] = self._init_key_generation.get(key, 0) + 1
@@ -1250,6 +1269,8 @@ class WarmAcpPool:
             if handles:
                 self._evicted += len(handles)
                 await asyncio.gather(*(_terminate_handle(h) for h in handles), return_exceptions=True)
+            if self._cleanup_tasks:
+                await asyncio.gather(*list(self._cleanup_tasks), return_exceptions=True)
             return len(handles)
 
         self._fp_generation[fingerprint] = self._fp_generation.get(fingerprint, 0) + 1

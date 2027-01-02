@@ -636,6 +636,7 @@ class CodexLiveSession:
         fallback_usage: Usage | None = None
         turn_raw_cumulative: Usage | None = None
         last_text = ""
+        saw_result = False
         is_error = False
         err_msg: str | None = None
         interrupted = False
@@ -675,6 +676,7 @@ class CodexLiveSession:
                             if isinstance(block, Mapping) and block.get("type") == "text" and isinstance(block.get("text"), str):
                                 last_text = block["text"]
                 elif etype == "result":
+                    saw_result = True
                     is_error = bool(event.get("is_error"))
                     if res_text := _extract_result_text(event):
                         last_text = res_text
@@ -689,6 +691,10 @@ class CodexLiveSession:
                 self._active_emitter = None
             if turn_raw_cumulative is not None:
                 self._cumulative_baseline = turn_raw_cumulative
+        if not saw_result:
+            is_error = True
+            if not err_msg:
+                err_msg = "Codex turn ended before turn/completed"
         final_usage = authoritative_usage if authoritative_usage is not None else fallback_usage
         if final_usage is not None:
             in_tok = max(0, int(final_usage.input_tokens or 0))
