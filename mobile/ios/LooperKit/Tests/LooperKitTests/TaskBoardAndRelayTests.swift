@@ -450,4 +450,241 @@ struct TaskBoardAndRelayTests {
             }
         }
     }
+
+    // MARK: - 5. Quick Steer vs Queue Wire Payload & Server Receipt Semantics
+
+    @MainActor
+    @Test("sendMidTurnSteer sends kind=instruct with interrupt=false for both steer and queue and maps server delivery receipts")
+    func sendMidTurnSteerWirePayloadAndReceiptTests() async throws {
+        let (profile, tokenStore) = try makeProfileAndStore(scope: .full)
+        let profileStore = InMemoryProfileStore(profiles: [profile])
+
+        final class CaptureBox: @unchecked Sendable {
+            var bodies: [[String: Any]] = []
+        }
+        let capture = CaptureBox()
+
+        let session = StubURLSession { request in
+            let url = request.url!
+            #expect(url.path == "/api/v1/live_workers/send")
+            let rawBody = request.httpBody ?? Data()
+            let json = (try JSONSerialization.jsonObject(with: rawBody) as? [String: Any]) ?? [:]
+            capture.bodies.append(json)
+
+            let delivery = json["delivery"] as? String
+            let wireMode = delivery == "queue" ? "queued_after_turn" : "steered"
+            let responseJSON = #"""
+            {
+              "task_id": "t-steer",
+              "to": "disp-7",
+              "matched_dispatches": ["disp-7"],
+              "delivery_mode": "\#(wireMode)",
+              "interrupt_status": "\#(wireMode)",
+              "message_id": 204
+            }
+            """#
+            return (Data(responseJSON.utf8), makeHTTPResponse(url: url, statusCode: 200))
+        }
+
+        let store = LooperStore(
+            tokenStore: tokenStore,
+            profileStore: profileStore,
+            activityDebounceNanoseconds: 0,
+            clientFactory: { p, ts in LooperAPIClient(profile: p, tokenStore: ts, session: session) }
+        )
+
+        let steerReceipt = try await store.sendMidTurnSteer(
+            taskId: "t-steer",
+            dispatchId: "disp-7",
+            message: "Adjust error handling",
+            deliveryMode: .steer
+        )
+        #expect(steerReceipt.deliveryMode == .steer)
+        #expect(steerReceipt.interruptStatus == "steered")
+        #expect(steerReceipt.messageId == 204)
+
+        let queueReceipt = try await store.sendMidTurnSteer(
+            taskId: "t-steer",
+            dispatchId: "disp-7",
+            message: "Run lint after current turn",
+            deliveryMode: .queued
+        )
+        #expect(queueReceipt.deliveryMode == .queued)
+        #expect(queueReceipt.interruptStatus == "queued_after_turn")
+
+        #expect(capture.bodies.count == 2)
+
+        // Steer payload: valid kind enum ("instruct"), delivery="steer", interrupt=false (never preempts turn)
+        let steerPayload = capture.bodies[0]
+        #expect(steerPayload["task_id"] as? String == "t-steer")
+        #expect(steerPayload["to"] as? String == "disp-7")
+        #expect(steerPayload["body"] as? String == "Adjust error handling")
+        #expect(steerPayload["kind"] as? String == "instruct")
+        #expect(steerPayload["delivery"] as? String == "steer")
+        #expect(steerPayload["interrupt"] as? Bool == false)
+
+        // Queue payload: valid kind enum ("instruct"), delivery="queue", interrupt=false
+        let queuePayload = capture.bodies[1]
+        #expect(queuePayload["task_id"] as? String == "t-steer")
+        #expect(queuePayload["to"] as? String == "disp-7")
+        #expect(queuePayload["body"] as? String == "Run lint after current turn")
+        #expect(queuePayload["kind"] as? String == "instruct")
+        #expect(queuePayload["delivery"] as? String == "queue")
+        #expect(queuePayload["interrupt"] as? Bool == false)
+
+        // Verify all server wire delivery_mode variants map cleanly
+        #expect(MidTurnSteerDeliveryMode(fromWire: "steered") == .steer)
+        #expect(MidTurnSteerDeliveryMode(fromWire: "soft_preempted") == .steer)
+        #expect(MidTurnSteerDeliveryMode(fromWire: "dispatched_idle") == .steer)
+        #expect(MidTurnSteerDeliveryMode(fromWire: "resumed") == .steer)
+        #expect(MidTurnSteerDeliveryMode(fromWire: "queued_after_turn") == .queued)
+        #expect(MidTurnSteerDeliveryMode(fromWire: "queue") == .queued)
+    }
+
+    // MARK: - 6. Needs You Option Shapes & Standalone Work Item Cards
+
+    @Test("TaskBoardNeedsYouAction decodes server asks[], nested question.options, top-level options, and user_gate fallback")
+    func needsYouActionDecodingVariantsTests() throws {
+        // 1. Server dashboard projection shape: options nested inside asks[0]
+        let serverAsksJSON = #"""
+        {
+          "item_id": "wi-asks-1",
+          "source": "work_item",
+          "question": "Choose deployment mode?",
+          "asks": [
+            {
+              "id": "ask-deploy",
+              "question": "Choose deployment mode?",
+              "options": [
+                {"key": "canary", "label": "Canary 10%", "description": "Gradual rollout"},
+                {"key": "full", "label": "Full rollout"}
+              ],
+              "recommended_index": 1,
+              "multi_select": true,
+              "allow_free_text": false
+            }
+          ],
+          "recommended_index": 1
+        }
+        """#
+        let fromAsks = try JSONDecoder().decode(TaskBoardNeedsYouAction.self, from: Data(serverAsksJSON.utf8))
+        #expect(fromAsks.itemId == "wi-asks-1")
+        #expect(fromAsks.source == "work_item")
+        #expect(fromAsks.askId == "ask-deploy")
+        #expect(fromAsks.question == "Choose deployment mode?")
+        #expect(fromAsks.options.count == 2)
+        #expect(fromAsks.options[0].key == "canary")
+        #expect(fromAsks.options[1].key == "full")
+        #expect(fromAsks.options[1].isRecommended == true)
+        #expect(fromAsks.recommendedOption?.key == "full")
+        #expect(fromAsks.multiSelect == true)
+        #expect(fromAsks.allowFreeText == false)
+        #expect(fromAsks.canSubmitOneTap == true)
+
+        // 2. Nested question object shape with string options
+        let nestedQuestionJSON = #"""
+        {
+          "item_id": "wi-nested-2",
+          "question": {
+            "id": "ask-nested",
+            "text": "Proceed with migration?",
+            "options": ["Proceed", "Defer"],
+            "recommended_index": 0
+          },
+          "version": 4
+        }
+        """#
+        let fromNested = try JSONDecoder().decode(TaskBoardNeedsYouAction.self, from: Data(nestedQuestionJSON.utf8))
+        #expect(fromNested.itemId == "wi-nested-2")
+        #expect(fromNested.askId == "ask-nested")
+        #expect(fromNested.question == "Proceed with migration?")
+        #expect(fromNested.options.map(\.label) == ["Proceed", "Defer"])
+        #expect(fromNested.options[0].isRecommended == true)
+        #expect(fromNested.expectedVersion == 4)
+        #expect(fromNested.canSubmitOneTap == true)
+
+        // 3. Top-level options shape
+        let topLevelJSON = #"""
+        {
+          "item_id": "wi-top-3",
+          "ask_id": "ask-top",
+          "question": "Approve PR?",
+          "options": [
+            {"key": "approve", "label": "Approve", "is_recommended": true},
+            {"key": "changes", "label": "Request Changes"}
+          ],
+          "expected_version": 2
+        }
+        """#
+        let fromTop = try JSONDecoder().decode(TaskBoardNeedsYouAction.self, from: Data(topLevelJSON.utf8))
+        #expect(fromTop.askId == "ask-top")
+        #expect(fromTop.options.count == 2)
+        #expect(fromTop.recommendedOption?.key == "approve")
+        #expect(fromTop.expectedVersion == 2)
+        #expect(fromTop.canSubmitOneTap == true)
+
+        // 4. user_gate shape with null item_id and empty asks -> safe read-only fallback
+        let userGateJSON = #"""
+        {
+          "item_id": null,
+          "source": "user_gate",
+          "question": "Waiting for your reply on plan",
+          "asks": [],
+          "recommended_index": null
+        }
+        """#
+        let fromGate = try JSONDecoder().decode(TaskBoardNeedsYouAction.self, from: Data(userGateJSON.utf8))
+        #expect(fromGate.itemId.isEmpty)
+        #expect(fromGate.source == "user_gate")
+        #expect(fromGate.question == "Waiting for your reply on plan")
+        #expect(fromGate.options.isEmpty)
+        #expect(fromGate.canSubmitOneTap == false)
+    }
+
+    @Test("TaskBoardItem decodes standalone Work Item card with null task_id safely")
+    func standaloneWorkItemBoardCardDecodingTest() throws {
+        let standaloneJSON = #"""
+        {
+          "card_id": "work_item:wi-standalone-9",
+          "task_id": null,
+          "work_item_id": "wi-standalone-9",
+          "title": "Design API contract",
+          "summary": "Waiting for owner sign-off",
+          "board_column": "needs_you",
+          "task_status": null,
+          "work_item_status": "needs_you",
+          "bot_id": "manager",
+          "bot_tag": "Secretary",
+          "needs_you": {
+            "item_id": "wi-standalone-9",
+            "source": "work_item",
+            "question": "Approve contract?",
+            "asks": [
+              {
+                "id": "ask-contract",
+                "question": "Approve contract?",
+                "options": [
+                  {"key": "yes", "label": "Yes"},
+                  {"key": "no", "label": "No"}
+                ],
+                "recommended_index": 0
+              }
+            ]
+          }
+        }
+        """#
+
+        let card = try JSONDecoder().decode(TaskBoardItem.self, from: Data(standaloneJSON.utf8))
+        #expect(card.id == "work_item:wi-standalone-9")
+        #expect(card.taskId.isEmpty)
+        #expect(card.hasTask == false)
+        #expect(card.isStandaloneWorkItem == true)
+        #expect(card.workItemId == "wi-standalone-9")
+        #expect(card.status == "needs_you")
+        #expect(card.column == .needsYou)
+        #expect(card.latestProgress == "Waiting for owner sign-off")
+        #expect(card.needsYou?.askId == "ask-contract")
+        #expect(card.needsYou?.options.count == 2)
+        #expect(card.needsYou?.canSubmitOneTap == true)
+    }
 }

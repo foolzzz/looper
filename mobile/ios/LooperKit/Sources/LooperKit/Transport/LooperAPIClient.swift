@@ -890,9 +890,9 @@ public extension LooperClientProtocol {
                 taskId: taskId,
                 to: dispatchId,
                 body: message,
-                kind: "steer",
+                kind: LiveWorkerMessageKind.instruct.rawValue,
                 delivery: deliveryMode.wireDeliveryValue,
-                interrupt: deliveryMode == .steer
+                interrupt: false
             )
         )
         let resolvedMode = response.deliveryMode.isEmpty

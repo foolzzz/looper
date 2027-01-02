@@ -280,6 +280,14 @@ public struct TaskBoardNeedsYouOption: Identifiable, Codable, Sendable, Equatabl
     }
 
     public init(from decoder: any Decoder) throws {
+        if let single = try? decoder.singleValueContainer(),
+           let rawString = try? single.decode(String.self) {
+            self.key = rawString
+            self.label = rawString
+            self.description = nil
+            self.isRecommended = false
+            return
+        }
         let container = try decoder.container(keyedBy: CodingKeys.self)
         let decodedKey = (try? container.decodeIfPresent(String.self, forKey: .key))
             ?? (try? container.decodeIfPresent(String.self, forKey: .id))
@@ -311,16 +319,44 @@ public struct TaskBoardNeedsYouAction: Codable, Sendable, Equatable {
     public let expectedVersion: Int?
     public let multiSelect: Bool
     public let allowFreeText: Bool
+    public let source: String?
 
     enum CodingKeys: String, CodingKey {
         case itemId = "item_id"
         case askId = "ask_id"
         case question
         case options
+        case asks
         case recommendedIndex = "recommended_index"
         case expectedVersion = "expected_version"
+        case version
         case multiSelect = "multi_select"
         case allowFreeText = "allow_free_text"
+        case source
+    }
+
+    private struct NestedAskDTO: Decodable {
+        let id: String?
+        let askId: String?
+        let question: String?
+        let text: String?
+        let title: String?
+        let options: [TaskBoardNeedsYouOption]?
+        let recommendedIndex: Int?
+        let multiSelect: Bool?
+        let allowFreeText: Bool?
+
+        enum CodingKeys: String, CodingKey {
+            case id
+            case askId = "ask_id"
+            case question
+            case text
+            case title
+            case options
+            case recommendedIndex = "recommended_index"
+            case multiSelect = "multi_select"
+            case allowFreeText = "allow_free_text"
+        }
     }
 
     public init(
@@ -331,7 +367,8 @@ public struct TaskBoardNeedsYouAction: Codable, Sendable, Equatable {
         recommendedIndex: Int? = nil,
         expectedVersion: Int? = nil,
         multiSelect: Bool = false,
-        allowFreeText: Bool = true
+        allowFreeText: Bool = true,
+        source: String? = nil
     ) {
         self.itemId = itemId
         self.askId = askId
@@ -341,15 +378,58 @@ public struct TaskBoardNeedsYouAction: Codable, Sendable, Equatable {
         self.expectedVersion = expectedVersion
         self.multiSelect = multiSelect
         self.allowFreeText = allowFreeText
+        self.source = source
     }
 
     public init(from decoder: any Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         self.itemId = (try? container.decodeIfPresent(String.self, forKey: .itemId)) ?? ""
-        self.askId = (try? container.decodeIfPresent(String.self, forKey: .askId)) ?? "ask-1"
-        self.question = (try? container.decodeIfPresent(String.self, forKey: .question)) ?? ""
-        let rawOptions = (try? container.decodeIfPresent([TaskBoardNeedsYouOption].self, forKey: .options)) ?? []
-        let recIdx = try? container.decodeIfPresent(Int.self, forKey: .recommendedIndex)
+        self.source = try? container.decodeIfPresent(String.self, forKey: .source)
+
+        // Decode nested question object if `question` is an object with nested options,
+        // or plain string when `question` is a top-level string.
+        let nestedQuestionObj = try? container.decodeIfPresent(NestedAskDTO.self, forKey: .question)
+        let topLevelQuestionStr = try? container.decodeIfPresent(String.self, forKey: .question)
+        let nestedAsks = (try? container.decodeIfPresent([NestedAskDTO].self, forKey: .asks)) ?? []
+        let firstAsk = nestedAsks.first
+
+        let topLevelAskId: String? = (try? container.decodeIfPresent(String.self, forKey: .askId)) ?? nil
+        let askIdCandidates: [String?] = [
+            topLevelAskId,
+            nestedQuestionObj?.id,
+            nestedQuestionObj?.askId,
+            firstAsk?.id,
+            firstAsk?.askId,
+        ]
+        let resolvedAskId: String = askIdCandidates
+            .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .first(where: { !$0.isEmpty }) ?? "ask-1"
+        self.askId = resolvedAskId
+
+        let questionCandidates: [String?] = [
+            topLevelQuestionStr,
+            nestedQuestionObj?.question,
+            nestedQuestionObj?.text,
+            nestedQuestionObj?.title,
+            firstAsk?.question,
+            firstAsk?.text,
+        ]
+        self.question = questionCandidates.compactMap { $0 }.first(where: { !$0.isEmpty }) ?? ""
+
+        let topLevelOptions = (try? container.decodeIfPresent([TaskBoardNeedsYouOption].self, forKey: .options)) ?? []
+        let questionOptions = nestedQuestionObj?.options ?? []
+        let askOptions = firstAsk?.options ?? []
+        let rawOptions: [TaskBoardNeedsYouOption]
+        if !topLevelOptions.isEmpty {
+            rawOptions = topLevelOptions
+        } else if !questionOptions.isEmpty {
+            rawOptions = questionOptions
+        } else {
+            rawOptions = askOptions
+        }
+
+        let topRecIdx: Int? = (try? container.decodeIfPresent(Int.self, forKey: .recommendedIndex)) ?? nil
+        let recIdx: Int? = topRecIdx ?? nestedQuestionObj?.recommendedIndex ?? firstAsk?.recommendedIndex
         self.recommendedIndex = recIdx
         if let recIdx, rawOptions.indices.contains(recIdx), !rawOptions[recIdx].isRecommended {
             self.options = rawOptions.enumerated().map { idx, opt in
@@ -363,9 +443,36 @@ public struct TaskBoardNeedsYouAction: Codable, Sendable, Equatable {
         } else {
             self.options = rawOptions
         }
-        self.expectedVersion = try? container.decodeIfPresent(Int.self, forKey: .expectedVersion)
-        self.multiSelect = (try? container.decodeIfPresent(Bool.self, forKey: .multiSelect)) ?? false
-        self.allowFreeText = (try? container.decodeIfPresent(Bool.self, forKey: .allowFreeText)) ?? true
+
+        let explicitVersion: Int? = (try? container.decodeIfPresent(Int.self, forKey: .expectedVersion)) ?? nil
+        let fallbackVersion: Int? = (try? container.decodeIfPresent(Int.self, forKey: .version)) ?? nil
+        self.expectedVersion = explicitVersion ?? fallbackVersion
+
+        let topMultiSelect: Bool? = (try? container.decodeIfPresent(Bool.self, forKey: .multiSelect)) ?? nil
+        self.multiSelect = topMultiSelect ?? nestedQuestionObj?.multiSelect ?? firstAsk?.multiSelect ?? false
+
+        let topAllowFreeText: Bool? = (try? container.decodeIfPresent(Bool.self, forKey: .allowFreeText)) ?? nil
+        self.allowFreeText = topAllowFreeText ?? nestedQuestionObj?.allowFreeText ?? firstAsk?.allowFreeText ?? true
+    }
+
+    public func encode(to encoder: any Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(itemId, forKey: .itemId)
+        try container.encode(askId, forKey: .askId)
+        try container.encode(question, forKey: .question)
+        try container.encode(options, forKey: .options)
+        try container.encodeIfPresent(recommendedIndex, forKey: .recommendedIndex)
+        try container.encodeIfPresent(expectedVersion, forKey: .expectedVersion)
+        try container.encode(multiSelect, forKey: .multiSelect)
+        try container.encode(allowFreeText, forKey: .allowFreeText)
+        try container.encodeIfPresent(source, forKey: .source)
+    }
+
+    /// True when this action can be resolved directly via 1-tap option buttons on a Work Item.
+    public var canSubmitOneTap: Bool {
+        !itemId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            && source != "user_gate"
+            && !options.isEmpty
     }
 
     /// Returns the recommended option, preferring explicit `isRecommended` or `recommendedIndex`.
@@ -385,11 +492,23 @@ public struct TaskBoardNeedsYouAction: Codable, Sendable, Equatable {
 /// Unified card returned by `POST /api/v1/dashboard/task_board` (or synthesized via fallback on server < 2.20.1).
 public struct TaskBoardItem: Identifiable, Codable, Sendable, Equatable {
     public var id: String {
+        if let cardId, !cardId.isEmpty { return cardId }
         if !taskId.isEmpty { return taskId }
-        if let workItemId, !workItemId.isEmpty { return workItemId }
+        if let workItemId, !workItemId.isEmpty { return "work_item:\(workItemId)" }
         return title
     }
 
+    /// True when this card is linked to a concrete task with a non-empty `taskId`.
+    public var hasTask: Bool {
+        !taskId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    /// True when this card represents a standalone Work Item without an associated task.
+    public var isStandaloneWorkItem: Bool {
+        !hasTask && !(workItemId?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+    }
+
+    public let cardId: String?
     public let taskId: String
     public let workItemId: String?
     public let title: String
@@ -408,16 +527,20 @@ public struct TaskBoardItem: Identifiable, Codable, Sendable, Equatable {
     public let updatedAt: String?
 
     enum CodingKeys: String, CodingKey {
+        case cardId = "card_id"
         case taskId = "task_id"
         case workItemId = "work_item_id"
         case title
         case name
         case status
+        case taskStatus = "task_status"
+        case workItemStatus = "work_item_status"
         case column = "board_column"
         case columnAlt = "column"
         case projectTag = "project_tag"
         case projectName = "project_name"
         case botTag = "bot_tag"
+        case botId = "bot_id"
         case managerId = "manager_id"
         case activeWorkers = "active_workers"
         case prStatus = "pr_status"
@@ -426,10 +549,12 @@ public struct TaskBoardItem: Identifiable, Codable, Sendable, Equatable {
         case elapsedSeconds = "elapsed_seconds"
         case costUsd = "cost_usd"
         case latestProgress = "latest_progress"
+        case summary
         case updatedAt = "updated_at"
     }
 
     public init(
+        cardId: String? = nil,
         taskId: String,
         workItemId: String? = nil,
         title: String,
@@ -447,6 +572,7 @@ public struct TaskBoardItem: Identifiable, Codable, Sendable, Equatable {
         latestProgress: String? = nil,
         updatedAt: String? = nil
     ) {
+        self.cardId = cardId
         self.taskId = taskId
         self.workItemId = workItemId
         self.title = title
@@ -475,13 +601,17 @@ public struct TaskBoardItem: Identifiable, Codable, Sendable, Equatable {
 
     public init(from decoder: any Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.cardId = try? container.decodeIfPresent(String.self, forKey: .cardId)
         let decodedTaskId = (try? container.decodeIfPresent(String.self, forKey: .taskId)) ?? ""
         self.taskId = decodedTaskId
         self.workItemId = try? container.decodeIfPresent(String.self, forKey: .workItemId)
         self.title = (try? container.decodeIfPresent(String.self, forKey: .title))
             ?? (try? container.decodeIfPresent(String.self, forKey: .name))
-            ?? decodedTaskId
-        let decodedStatus = (try? container.decodeIfPresent(String.self, forKey: .status)) ?? "planned"
+            ?? (decodedTaskId.isEmpty ? (self.workItemId ?? "") : decodedTaskId)
+        let explicitStatus: String? = (try? container.decodeIfPresent(String.self, forKey: .status)) ?? nil
+        let taskStatusVal: String? = (try? container.decodeIfPresent(String.self, forKey: .taskStatus)) ?? nil
+        let workItemStatusVal: String? = (try? container.decodeIfPresent(String.self, forKey: .workItemStatus)) ?? nil
+        let decodedStatus = explicitStatus ?? taskStatusVal ?? workItemStatusVal ?? "planned"
         self.status = decodedStatus
         let decodedNeedsYou = try? container.decodeIfPresent(TaskBoardNeedsYouAction.self, forKey: .needsYou)
         self.needsYou = decodedNeedsYou
@@ -500,17 +630,26 @@ public struct TaskBoardItem: Identifiable, Codable, Sendable, Equatable {
         self.projectTag = (try? container.decodeIfPresent(String.self, forKey: .projectTag))
             ?? (try? container.decodeIfPresent(String.self, forKey: .projectName))
         self.botTag = try? container.decodeIfPresent(String.self, forKey: .botTag)
-        self.managerId = (try? container.decodeIfPresent(String.self, forKey: .managerId)) ?? self.botTag
+        let decodedManagerId: String? = (try? container.decodeIfPresent(String.self, forKey: .managerId)) ?? nil
+        let decodedBotId: String? = (try? container.decodeIfPresent(String.self, forKey: .botId)) ?? nil
+        self.managerId = decodedManagerId ?? decodedBotId ?? self.botTag
         self.prStatus = try? container.decodeIfPresent(TaskBoardPRStatus.self, forKey: .prStatus)
         self.diffChangedFiles = max(0, (try? container.decodeIfPresent(Int.self, forKey: .diffChangedFiles)) ?? 0)
         self.elapsedSeconds = try? container.decodeIfPresent(Double.self, forKey: .elapsedSeconds)
         self.costUsd = try? container.decodeIfPresent(Double.self, forKey: .costUsd)
-        self.latestProgress = try? container.decodeIfPresent(String.self, forKey: .latestProgress)
+        let explicitProgress = try? container.decodeIfPresent(String.self, forKey: .latestProgress)
+        if let explicitProgress, !explicitProgress.isEmpty {
+            self.latestProgress = explicitProgress
+        } else {
+            let summaryText = try? container.decodeIfPresent(String.self, forKey: .summary)
+            self.latestProgress = (summaryText?.isEmpty == false) ? summaryText : nil
+        }
         self.updatedAt = try? container.decodeIfPresent(String.self, forKey: .updatedAt)
     }
 
     public func encode(to encoder: any Encoder) throws {
         var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encodeIfPresent(cardId, forKey: .cardId)
         try container.encode(taskId, forKey: .taskId)
         try container.encodeIfPresent(workItemId, forKey: .workItemId)
         try container.encode(title, forKey: .title)
@@ -548,6 +687,7 @@ public struct TaskBoardItem: Identifiable, Codable, Sendable, Equatable {
     /// Returns a copy with `column` and `needsYou` updated (used for optimistic 1-tap resolution).
     public func resolvingNeedsYou(nextColumn: TaskBoardColumn = .inProgress) -> TaskBoardItem {
         TaskBoardItem(
+            cardId: cardId,
             taskId: taskId,
             workItemId: workItemId,
             title: title,
@@ -679,7 +819,7 @@ public enum MidTurnSteerDeliveryMode: String, Codable, Sendable, Equatable, Case
 
     public init(fromWire raw: String) {
         switch raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
-        case "steer", "interrupt", "immediate":
+        case "steer", "steered", "soft_preempted", "dispatched_idle", "resumed", "interrupt", "interrupted", "immediate":
             self = .steer
         default:
             self = .queued

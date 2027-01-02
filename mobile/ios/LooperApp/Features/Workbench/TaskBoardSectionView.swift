@@ -90,12 +90,14 @@ struct TaskBoardSectionView: View {
 
     @ViewBuilder
     private func taskBoardCardRow(_ item: TaskBoardItem) -> some View {
+        let canOpenCard = item.hasTask || item.isStandaloneWorkItem
         VStack(alignment: .leading, spacing: 8) {
             Button {
-                LooperHaptics.impactLight()
-                if !item.taskId.isEmpty {
+                if item.hasTask {
+                    LooperHaptics.impactLight()
                     onSelectTask(item)
-                } else if let workItemId = item.workItemId, !workItemId.isEmpty {
+                } else if let workItemId = item.workItemId?.trimmingCharacters(in: .whitespacesAndNewlines), !workItemId.isEmpty {
+                    LooperHaptics.impactLight()
                     onOpenWorkItem(workItemId)
                 }
             } label: {
@@ -137,8 +139,15 @@ struct TaskBoardSectionView: View {
                             .lineLimit(2)
                     }
 
-                    // Row 3: Compact metadata badges (Project, Bot, PR/CI, Changed Files)
+                    // Row 3: Compact metadata badges (Standalone Work Item, Project, Bot, PR/CI, Changed Files)
                     HStack(spacing: 6) {
+                        if item.isStandaloneWorkItem {
+                            compactBadge(
+                                icon: "tray.full.fill",
+                                text: store.tx("事项", "Work Item"),
+                                tint: LooperTheme.accent
+                            )
+                        }
                         if let project = item.projectTag, !project.isEmpty {
                             compactBadge(icon: "folder.fill", text: project, tint: .secondary)
                         }
@@ -161,6 +170,7 @@ struct TaskBoardSectionView: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
+            .disabled(!canOpenCard)
 
             // Inline 1-Tap Needs You approval controls directly on the card
             if let needsYou = item.needsYou {
@@ -341,7 +351,7 @@ struct NeedsYouOneTapCardView: View {
                     .lineLimit(3)
             }
 
-            if !action.options.isEmpty {
+            if action.canSubmitOneTap {
                 VStack(spacing: 6) {
                     ForEach(action.options) { option in
                         let isSubmittingThis = submittingOptionKey == option.key
@@ -402,6 +412,10 @@ struct NeedsYouOneTapCardView: View {
                         .disabled(isDisabled)
                     }
                 }
+            } else if action.source == "user_gate" {
+                Text(store.tx("点击卡片打开任务详情回复", "Open task detail to reply"))
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
             }
 
             if let feedback = feedbackMessage, !feedback.isEmpty {

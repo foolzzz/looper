@@ -439,4 +439,149 @@ struct RealtimeStreamingEventsTests {
         }
         #expect(stub.bootstrapCallCount == bootstrapCountAfterInit + 1)
     }
+
+    @Test("ServerRealtimeEvent unwraps business event types from /api/mobile/events activity envelopes and preserves generic activity fallback")
+    func unwrapsBusinessEventsFromActivityEnvelope() {
+        // 1. live_worker.delta wrapped in event: activity (actual /api/mobile/events wire format)
+        let wrappedDelta = SSEEvent(
+            id: "ep2:10",
+            event: "activity",
+            data: #"""
+            {
+              "task_id": "t-90",
+              "type": "live_worker.delta",
+              "dispatch_id": "disp-90",
+              "seat_key": "ios@w1",
+              "kind": "assistant",
+              "text": "Patched SSE decoder"
+            }
+            """#
+        )
+        guard case .liveWorkerDelta(let delta) = ServerRealtimeEvent.decode(from: wrappedDelta) else {
+            Issue.record("Expected .liveWorkerDelta unwrapped from event: activity")
+            return
+        }
+        #expect(delta.taskId == "t-90")
+        #expect(delta.dispatchId == "disp-90")
+        #expect(delta.text == "Patched SSE decoder")
+
+        // 2. work_item.updated wrapped in event: activity
+        let wrappedWorkItem = SSEEvent(
+            id: "ep2:11",
+            event: "activity",
+            data: #"{"task_id":"*","type":"work_item.updated","item_id":"wi-5","status":"needs_you"}"#
+        )
+        guard case .workItemUpdated(let workItemEv) = ServerRealtimeEvent.decode(from: wrappedWorkItem) else {
+            Issue.record("Expected .workItemUpdated unwrapped from event: activity")
+            return
+        }
+        #expect(workItemEv.itemId == "wi-5")
+
+        // 3. bot_room.message wrapped in event: activity
+        let wrappedBotRoom = SSEEvent(
+            id: "ep2:12",
+            event: "activity",
+            data: #"{"task_id":"*","type":"bot_room.message","room_id":"room-1","message_id":"msg-9"}"#
+        )
+        guard case .botRoomMessage(let botRoomEv) = ServerRealtimeEvent.decode(from: wrappedBotRoom) else {
+            Issue.record("Expected .botRoomMessage unwrapped from event: activity")
+            return
+        }
+        #expect(botRoomEv.roomId == "room-1")
+
+        // 4. dashboard.task_board.updated wrapped in event: activity
+        let wrappedBoard = SSEEvent(
+            id: "ep2:13",
+            event: "activity",
+            data: #"{"task_id":"t-90","type":"dashboard.task_board.updated","next_column":"in_progress"}"#
+        )
+        guard case .taskBoardUpdated(let boardEv) = ServerRealtimeEvent.decode(from: wrappedBoard) else {
+            Issue.record("Expected .taskBoardUpdated unwrapped from event: activity")
+            return
+        }
+        #expect(boardEv.taskId == "t-90")
+
+        // 5. task.changed wrapped in event: activity
+        let wrappedTaskChanged = SSEEvent(
+            id: "ep2:14",
+            event: "activity",
+            data: #"{"task_id":"t-90","type":"task.changed"}"#
+        )
+        #expect(ServerRealtimeEvent.decode(from: wrappedTaskChanged) == .taskChanged)
+
+        // 6. Generic activity frames (no type, type=activity, or generic task.activity) remain .activity
+        let plainActivity = SSEEvent(
+            id: "ep2:15",
+            event: "activity",
+            data: #"{"task_id":"t-90","kind":"progress","summary":"Compiling"}"#
+        )
+        #expect(ServerRealtimeEvent.decode(from: plainActivity) == .activity)
+
+        let genericTaskActivity = SSEEvent(
+            id: "ep2:16",
+            event: "activity",
+            data: #"{"task_id":"t-90","type":"task.activity","summary":"Step finished"}"#
+        )
+        #expect(ServerRealtimeEvent.decode(from: genericTaskActivity) == .activity)
+    }
+
+    @MainActor
+    @Test("LooperStore dispatches activity-wrapped business SSE frames to dedicated handlers without spurious bootstrap refetch")
+    func storeDispatchesActivityWrappedBusinessEvents() async throws {
+        let (profile, tokenStore) = try makeProfileAndStore()
+        let profileStore = InMemoryServerProfileStore(profiles: [profile], activeId: profile.id)
+        let stub = StubLooperClient(
+            deviceId: profile.deviceId,
+            bootstrapSnapshot: BootstrapSnapshot(serverVersion: "2.20.1", eventSeq: "ep3:0")
+        )
+
+        let store = LooperStore(
+            tokenStore: tokenStore,
+            profileStore: profileStore,
+            activityDebounceNanoseconds: 5_000_000,
+            clientFactory: { _, _ in stub }
+        )
+        let baselineBootstrap = stub.bootstrapCallCount
+
+        // Wrapped live_worker.delta updates liveWorkerBuffers in place with zero bootstrap calls
+        store.handleRealtimeServerEvent(
+            SSEEvent(
+                id: "ep3:1",
+                event: "activity",
+                data: #"{"task_id":"t-1","type":"live_worker.delta","dispatch_id":"d-wrap","seat_key":"ios@w1","kind":"assistant","text":"Streaming chunk"}"#
+            )
+        )
+        #expect(store.liveWorkerBuffers["d-wrap"]?.assistantText == "Streaming chunk")
+        #expect(stub.bootstrapCallCount == baselineBootstrap)
+
+        // Wrapped work_item.updated marks workItemsSupported and schedules dedicated refresh
+        store.handleRealtimeServerEvent(
+            SSEEvent(
+                id: "ep3:2",
+                event: "activity",
+                data: #"{"task_id":"*","type":"work_item.updated","item_id":"wi-wrap","status":"needs_you"}"#
+            )
+        )
+        #expect(store.workItemsSupported == true)
+
+        // Wrapped bot_room.message marks botRoomsSupported
+        store.handleRealtimeServerEvent(
+            SSEEvent(
+                id: "ep3:3",
+                event: "activity",
+                data: #"{"task_id":"*","type":"bot_room.message","room_id":"room-wrap","message_id":"m-1"}"#
+            )
+        )
+        #expect(store.botRoomsSupported == true)
+
+        // Wrapped dashboard.task_board.updated marks taskBoardSupported
+        store.handleRealtimeServerEvent(
+            SSEEvent(
+                id: "ep3:4",
+                event: "activity",
+                data: #"{"task_id":"t-1","type":"dashboard.task_board.updated","next_column":"done"}"#
+            )
+        )
+        #expect(store.taskBoardSupported == true)
+    }
 }

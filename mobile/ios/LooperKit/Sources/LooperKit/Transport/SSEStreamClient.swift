@@ -23,12 +23,12 @@ public struct SSEEvent: Sendable, Equatable {
     }
 
     /// Parses a `bot_mail.updated` SSE frame (matching either `event: bot_mail.updated`
-    /// or a JSON envelope with `"type": "bot_mail.updated"`).
+    /// or a `message`/`activity` JSON envelope with `"type": "bot_mail.updated"`).
     public func decodeBotMailUpdatedEvent(decoder: JSONDecoder = JSONDecoder()) -> BotMailUpdatedEvent? {
         if event == "bot_mail.updated" {
             return (try? decodeJSON(BotMailUpdatedEvent.self, decoder: decoder)) ?? BotMailUpdatedEvent()
         }
-        guard event.isEmpty || event == "message" else { return nil }
+        guard event.isEmpty || event == "message" || event == "activity" else { return nil }
         struct TypeProbe: Decodable { let type: String? }
         guard let probe = try? decodeJSON(TypeProbe.self, decoder: decoder),
               probe.type == "bot_mail.updated" else {
@@ -38,12 +38,12 @@ public struct SSEEvent: Sendable, Equatable {
     }
 
     /// Parses a `bot_room.message` SSE frame (matching either `event: bot_room.message`
-    /// or a JSON envelope with `"type": "bot_room.message"`).
+    /// or a `message`/`activity` JSON envelope with `"type": "bot_room.message"`).
     public func decodeBotRoomMessageEvent(decoder: JSONDecoder = JSONDecoder()) -> BotRoomMessageEvent? {
         if event == "bot_room.message" {
             return (try? decodeJSON(BotRoomMessageEvent.self, decoder: decoder)) ?? BotRoomMessageEvent()
         }
-        guard event.isEmpty || event == "message" else { return nil }
+        guard event.isEmpty || event == "message" || event == "activity" else { return nil }
         struct TypeProbe: Decodable { let type: String? }
         guard let probe = try? decodeJSON(TypeProbe.self, decoder: decoder),
               probe.type == "bot_room.message" else {
@@ -53,12 +53,12 @@ public struct SSEEvent: Sendable, Equatable {
     }
 
     /// Parses a `dashboard.task_board.updated` SSE frame (matching either `event: dashboard.task_board.updated`
-    /// or a JSON envelope with `"type": "dashboard.task_board.updated"`).
+    /// or a `message`/`activity` JSON envelope with `"type": "dashboard.task_board.updated"`).
     public func decodeTaskBoardUpdatedEvent(decoder: JSONDecoder = JSONDecoder()) -> TaskBoardUpdatedEvent? {
         if event == "dashboard.task_board.updated" {
             return (try? decodeJSON(TaskBoardUpdatedEvent.self, decoder: decoder)) ?? TaskBoardUpdatedEvent()
         }
-        guard event.isEmpty || event == "message" else { return nil }
+        guard event.isEmpty || event == "message" || event == "activity" else { return nil }
         struct TypeProbe: Decodable { let type: String? }
         guard let probe = try? decodeJSON(TypeProbe.self, decoder: decoder),
               probe.type == "dashboard.task_board.updated" else {

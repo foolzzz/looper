@@ -645,6 +645,23 @@ struct WorkbenchView: View {
                         store: store,
                         items: filteredTaskBoardItems,
                         onSelectTask: { boardItem in
+                            guard boardItem.hasTask else {
+                                if let workItemId = boardItem.workItemId?.trimmingCharacters(in: .whitespacesAndNewlines),
+                                   !workItemId.isEmpty {
+                                    if let existing = store.activeWorkItems.first(where: { $0.itemId == workItemId })
+                                        ?? store.workItems.first(where: { $0.itemId == workItemId }) {
+                                        selectedWorkItem = existing
+                                    } else {
+                                        Task {
+                                            if let detail = try? await store.getWorkItemDetail(itemId: workItemId, includeEvents: false, includeLinks: false),
+                                               let fetched = detail.item {
+                                                selectedWorkItem = fetched
+                                            }
+                                        }
+                                    }
+                                }
+                                return
+                            }
                             if let existing = store.workbenchTasks.first(where: { $0.taskId == boardItem.taskId }) {
                                 selectedTask = existing
                             } else {
@@ -652,8 +669,16 @@ struct WorkbenchView: View {
                             }
                         },
                         onOpenWorkItem: { workItemId in
-                            if let existing = store.activeWorkItems.first(where: { $0.itemId == workItemId }) {
+                            if let existing = store.activeWorkItems.first(where: { $0.itemId == workItemId })
+                                ?? store.workItems.first(where: { $0.itemId == workItemId }) {
                                 selectedWorkItem = existing
+                            } else {
+                                Task {
+                                    if let detail = try? await store.getWorkItemDetail(itemId: workItemId, includeEvents: false, includeLinks: false),
+                                       let fetched = detail.item {
+                                        selectedWorkItem = fetched
+                                    }
+                                }
                             }
                         }
                     )
