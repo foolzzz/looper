@@ -1,8 +1,9 @@
 name: iOS Tests
 
 # Path-scoped 2-tier Hybrid iOS CI:
-# - Triggers only when mobile/ios/** or this workflow changes (plus manual workflow_dispatch),
-#   consuming zero macOS minutes on backend, web, or desktop pull requests.
+# - Triggers when mobile/ios/**, server API contract files, or this workflow changes
+#   (plus manual workflow_dispatch). Server contract changes run LooperKit Swift 6
+#   contract tests without triggering the heavier unsigned LooperApp archive job.
 # - Routes trusted same-repo runs to the local Mac self-hosted runner (`mac-looper`) when online
 #   and idle, with automatic fallback to GitHub Hosted macOS (`macos-15-intel` for LooperKit
 #   Swift 6 package tests, `macos-15` for unsigned LooperApp Release archive verification).
@@ -11,6 +12,10 @@ on:
     paths:
       - "mobile/ios/**"
       - ".github/workflows/ios-tests.yml"
+      - "looper/agents/v1_domains/**"
+      - "looper/agents/api_v1.py"
+      - "looper/agents/http_server.py"
+      - "looper/agents/broadcast.py"
   workflow_dispatch:
     inputs:
       runner:

@@ -29,6 +29,7 @@ jobs:
     outputs:
       docs_only: ${{ steps.filter.outputs.docs_only }}
       web: ${{ steps.filter.outputs.web }}
+      desktop: ${{ steps.filter.outputs.desktop }}
       darwin: ${{ steps.filter.outputs.darwin }}
     steps:
       - uses: actions/checkout@v7
@@ -42,9 +43,11 @@ jobs:
         run: |
           docs_only=false
           web=true
+          desktop=true
           darwin=true
           if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
             web=false
+            desktop=false
             # Disable rename detection so moving code into docs still runs tests.
             git diff --no-renames --name-only -z "$BASE_SHA...$HEAD_SHA" > "$RUNNER_TEMP/changed-paths"
             if [[ -s "$RUNNER_TEMP/changed-paths" ]]; then
@@ -62,15 +65,20 @@ jobs:
                   docs/*|*.md|changes/*|web/*|desktop/*|mobile/*|ios/*|.npmrc|docker/*|deploy/*|examples/*|rfc/*|looper/db/*|looper/agents/v1_domains/*) ;;
                   *) darwin=true ;;
                 esac
-                # Include staging and source-fingerprint inputs outside web/.
+                # Include staging, source-fingerprint, and server API contract inputs outside web/.
                 case "$path" in
-                  web/*|scripts/stage-dashboard.sh|looper/components.py|looper/components.toml|.github/workflows/python-tests.yml|.npmrc|.gitignore) web=true ;;
+                  web/*|scripts/stage-dashboard.sh|looper/components.py|looper/components.toml|looper/agents/v1_domains/*|looper/agents/api_v1.py|looper/agents/http_server.py|looper/agents/broadcast.py|.github/workflows/python-tests.yml|.npmrc|.gitignore) web=true ;;
+                esac
+                # Trigger Desktop typecheck, Vitest, and build on desktop or server API contract changes.
+                case "$path" in
+                  desktop/*|looper/agents/v1_domains/*|looper/agents/api_v1.py|looper/agents/http_server.py|looper/agents/broadcast.py|.github/workflows/python-tests.yml|.npmrc) desktop=true ;;
                 esac
               done < "$RUNNER_TEMP/changed-paths"
             fi
           fi
           echo "docs_only=$docs_only" >> "$GITHUB_OUTPUT"
           echo "web=$web" >> "$GITHUB_OUTPUT"
+          echo "desktop=$desktop" >> "$GITHUB_OUTPUT"
           echo "darwin=$darwin" >> "$GITHUB_OUTPUT"
 
   changelog-fragment:
@@ -805,6 +813,45 @@ jobs:
       - name: Run the tests
         if: needs.changes.outputs.docs_only != 'true'
         run: npm ci && npx tsc -b && npm test
+
+      - name: Report docs-only success
+        if: needs.changes.outputs.docs_only == 'true'
+        working-directory: ${{ github.workspace }}
+        run: echo "Docs-only pull request; test steps skipped."
+
+  desktop:
+    name: Desktop tests
+    needs: changes
+    if: needs.changes.outputs.docs_only != 'true' && (needs.changes.outputs.desktop == 'true' || github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && startsWith(github.head_ref, 'codex/release-')))
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: desktop
+    env:
+      ELECTRON_SKIP_BINARY_DOWNLOAD: "1"
+    steps:
+      - if: needs.changes.outputs.docs_only != 'true'
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-node@v7
+        if: needs.changes.outputs.docs_only != 'true'
+        with:
+          node-version: "24"
+
+      - name: Typecheck, test, and build desktop
+        if: needs.changes.outputs.docs_only != 'true'
+        run: |
+          if [ -f package-lock.json ]; then
+            npm ci
+          else
+            npm install --no-audit --no-fund
+          fi
+          npx tsc -p tsconfig.json --noEmit
+          npm test
+          npm run build
 
       - name: Report docs-only success
         if: needs.changes.outputs.docs_only == 'true'

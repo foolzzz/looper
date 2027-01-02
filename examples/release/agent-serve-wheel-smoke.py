@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
 """A release wheel runs `looper serve`: it carries the schema and the dashboard.
 
-Builds the wheel from this checkout, checks its contents, installs it into a
-fresh virtualenv and resolves both files from the installed package (not the
-checkout), and checks that it installs the ``looper`` command (the retired ``loopx``
-alias is gone). With LOOPER_TEST_DATABASE_URL pointing at a disposable database it
-also starts the installed `looper serve` and fetches the dashboard and the API.
+Builds the wheel from this checkout, checks its contents (including every
+dynamically discovered v1 domain module and registered OpenAPI operation),
+installs it into a fresh virtualenv and resolves both files from the installed
+package (not the checkout), and checks that it installs the ``looper`` command
+(the retired ``loopx`` alias is gone). With LOOPER_TEST_DATABASE_URL pointing at
+a disposable database it also starts the installed `looper serve` and fetches
+the dashboard, the OpenAPI document, and the API.
 Run `scripts/stage-dashboard.sh` first; the staged dashboard is not in Git.
 """
 
@@ -22,12 +24,47 @@ import time
 import urllib.error
 import urllib.request
 import zipfile
+from collections.abc import Mapping, Sequence
 from pathlib import Path
+from typing import Any
 
 ROOT = Path(__file__).resolve().parents[2]
-REQUIRED = ("looper/db/schema.sql", "looper/web/dashboard/index.html",
-            "looper/agents/runtimes/runner/dsh_runner/src/main.ts",
-            "looper/agents/runtimes/runner/dsh_runner/src/tool-deadlines.json")
+REQUIRED = (
+    "looper/db/schema.sql",
+    "looper/web/dashboard/index.html",
+    "looper/agents/runtimes/runner/dsh_runner/src/main.ts",
+    "looper/agents/runtimes/runner/dsh_runner/src/tool-deadlines.json",
+)
+CRITICAL_V1_DOMAINS = (
+    "activity",
+    "bot_mail",
+    "bot_rooms",
+    "dashboard",
+    "execution_hosts",
+    "fleet_pulse",
+    "live_workers",
+    "llm_traces",
+    "operator_chat_streams",
+    "projects",
+    "provider_pool",
+    "remote_worktree",
+    "session_routing_ops",
+    "sessions",
+    "status",
+    "task_create",
+    "work_items",
+    "worktree_diff",
+)
+CRITICAL_V1_OPERATIONS = (
+    "system.status",
+    "project_admin.list",
+    "dashboard.task_board",
+    "dashboard.task_workspace",
+    "work_items.list",
+    "live_workers.list",
+    "worktree_diff.files",
+    "execution_hosts.list",
+)
 
 
 def run(*cmd: str, cwd: Path, env: dict[str, str] | None = None) -> str:
@@ -40,7 +77,100 @@ def free_port() -> int:
         return s.getsockname()[1]
 
 
-def serve_check(venv: Path, work: Path, dsn: str) -> None:
+def expected_source_domains(root: Path = ROOT) -> tuple[str, ...]:
+    """Return every public v1 domain module present in the source checkout."""
+    domains_dir = root / "looper" / "agents" / "v1_domains"
+    if not domains_dir.is_dir():
+        return ()
+    return tuple(
+        sorted(
+            path.stem
+            for path in domains_dir.glob("*.py")
+            if not path.stem.startswith("_")
+        )
+    )
+
+
+def extract_openapi_operations(doc: Mapping[str, Any]) -> dict[str, tuple[str, str]]:
+    """Extract {operationId: (METHOD, path)} from an OpenAPI 3.1 document."""
+    assert doc.get("openapi") == "3.1.0", f"unexpected OpenAPI version: {doc.get('openapi')!r}"
+    paths = doc.get("paths")
+    assert isinstance(paths, Mapping) and paths, "OpenAPI document has no paths"
+    ops: dict[str, tuple[str, str]] = {}
+    for path, item in paths.items():
+        if not isinstance(item, Mapping):
+            continue
+        for method, spec in item.items():
+            if not isinstance(spec, Mapping) or "operationId" not in spec:
+                continue
+            op_id = spec["operationId"]
+            assert isinstance(op_id, str) and op_id, f"invalid operationId at {method} {path}"
+            ops[op_id] = (method.upper(), str(path))
+    assert ops, "OpenAPI document exposed zero operations"
+    return ops
+
+
+def verify_wheel_domain_files(names: set[str], expected_domains: Sequence[str]) -> None:
+    """Ensure every expected v1 domain module is packaged inside the wheel."""
+    required = sorted(set(expected_domains) | set(CRITICAL_V1_DOMAINS))
+    missing = [
+        mod
+        for mod in required
+        if f"looper/agents/v1_domains/{mod}.py" not in names
+    ]
+    assert not missing, f"wheel lacks v1 domain modules: {missing}"
+
+
+def verify_registered_domains_and_operations(
+    installed_modules: Sequence[str],
+    installed_doc: Mapping[str, Any],
+    *,
+    expected_domains: Sequence[str] = (),
+    expected_operations: Mapping[str, tuple[str, str]] | None = None,
+) -> dict[str, tuple[str, str]]:
+    """Verify dynamic v1 domain registration and OpenAPI operation completeness."""
+    installed_set = set(installed_modules)
+    required_domains = set(expected_domains) | set(CRITICAL_V1_DOMAINS)
+    missing_domains = sorted(required_domains - installed_set)
+    assert not missing_domains, f"installed wheel did not register v1 domains: {missing_domains}"
+
+    installed_ops = extract_openapi_operations(installed_doc)
+    missing_critical = [op for op in CRITICAL_V1_OPERATIONS if op not in installed_ops]
+    assert not missing_critical, f"installed OpenAPI missing critical operations: {missing_critical}"
+
+    if expected_operations is not None:
+        missing_ops = sorted(set(expected_operations) - set(installed_ops))
+        assert not missing_ops, f"installed OpenAPI missing operations: {missing_ops[:20]}"
+        drifted = {
+            op_id: (expected_operations[op_id], installed_ops[op_id])
+            for op_id in sorted(expected_operations)
+            if installed_ops.get(op_id) != expected_operations[op_id]
+        }
+        assert not drifted, f"installed OpenAPI routes drifted: {drifted}"
+
+    return installed_ops
+
+
+def _source_openapi_operations(root: Path = ROOT) -> dict[str, tuple[str, str]] | None:
+    if not (root / "looper" / "agents" / "api_v1.py").is_file():
+        return None
+    env = {**os.environ, "PYTHONPATH": str(root)}
+    raw = run(
+        sys.executable,
+        "-c",
+        "import json; from looper.agents import api_v1; print(json.dumps(api_v1.document()))",
+        cwd=root,
+        env=env,
+    )
+    return extract_openapi_operations(json.loads(raw))
+
+
+def serve_check(
+    venv: Path,
+    work: Path,
+    dsn: str,
+    expected_operations: Mapping[str, tuple[str, str]] | None = None,
+) -> None:
     port = free_port()
     env = {**os.environ, "LOOPER_DATABASE_URL": dsn}
     for name in ("LARK_APP_ID", "TELEGRAM_BOT_TOKEN"):
@@ -95,7 +225,21 @@ def serve_check(venv: Path, work: Path, dsn: str) -> None:
         with urllib.request.urlopen(request, timeout=5) as response:
             projects = json.load(response)
         assert projects["status"] == "ok" and isinstance(projects["result"]["projects"], list), projects
-        print("PASS installed looper serve answers the dashboard and the API, and refuses /api/ without the token")
+        if expected_operations is not None:
+            openapi_req = urllib.request.Request(f"{base}/api/v1/openapi.json", headers=auth, method="GET")
+            with urllib.request.urlopen(openapi_req, timeout=10) as response:
+                live_openapi = json.load(response)
+            live_ops = extract_openapi_operations(live_openapi)
+            missing_critical = [op for op in CRITICAL_V1_OPERATIONS if op not in live_ops]
+            assert not missing_critical, f"live /api/v1/openapi.json missing critical operations: {missing_critical}"
+            missing_live = sorted(set(expected_operations) - set(live_ops))
+            assert not missing_live, f"live /api/v1/openapi.json missing operations: {missing_live[:20]}"
+            print(
+                "PASS installed looper serve answers the dashboard, OpenAPI "
+                f"({len(live_ops)} operations), and the API, and refuses /api/ without the token"
+            )
+        else:
+            print("PASS installed looper serve answers the dashboard and the API, and refuses /api/ without the token")
     finally:
         proc.terminate()
         proc.wait(timeout=30)
@@ -107,7 +251,9 @@ def install_and_check(wheel: Path, work: Path) -> None:
     missing = [n for n in REQUIRED if n not in names]
     assert not missing, f"wheel lacks {missing}"
     assert any(n.startswith("looper/web/dashboard/assets/") for n in names), "wheel lacks dashboard assets"
-    print(f"PASS {wheel.name} carries the schema and the dashboard")
+    expected_domains = expected_source_domains(ROOT)
+    verify_wheel_domain_files(names, expected_domains)
+    print(f"PASS {wheel.name} carries the schema, dashboard, and {len(expected_domains)} v1 domains")
 
     venv = work / "venv"
     run("uv", "venv", "--python", sys.executable, str(venv), cwd=work)
@@ -123,6 +269,28 @@ def install_and_check(wheel: Path, work: Path) -> None:
     assert str(work) in str(static_dir) and (static_dir / "index.html").is_file(), static_dir
     assert str(work) in str(schema) and schema.is_file(), schema
     print("PASS the installed package resolves its own schema and dashboard")
+
+    installed_meta = json.loads(
+        run(
+            str(venv / "bin" / "python"),
+            "-c",
+            "import json; from looper.agents import api_v1, v1_domains; "
+            "print(json.dumps({'modules': list(v1_domains.MODULES), 'document': api_v1.document()}))",
+            cwd=work,
+        )
+    )
+    expected_ops = _source_openapi_operations(ROOT)
+    installed_ops = verify_registered_domains_and_operations(
+        installed_meta["modules"],
+        installed_meta["document"],
+        expected_domains=expected_domains,
+        expected_operations=expected_ops,
+    )
+    print(
+        f"PASS the installed wheel dynamically registers all {len(installed_meta['modules'])} "
+        f"v1 domains and {len(installed_ops)} OpenAPI operations"
+    )
+
     version = run(str(venv / "bin" / "looper"), "--version", cwd=work).split()
     assert version[0] == "looper", version
     assert not (venv / "bin" / "loopx").exists(), "the retired loopx alias is installed"
@@ -130,7 +298,7 @@ def install_and_check(wheel: Path, work: Path) -> None:
 
     dsn = os.environ.get("LOOPER_TEST_DATABASE_URL")
     if dsn:
-        serve_check(venv, work, dsn)
+        serve_check(venv, work, dsn, expected_operations=installed_ops)
     else:
         print("SKIP serve check: LOOPER_TEST_DATABASE_URL is not set")
 

@@ -89,6 +89,10 @@ def test_ios_workflow_triggers_are_path_scoped_and_safe() -> None:
     assert on_block["pull_request"]["paths"] == [
         "mobile/ios/**",
         ".github/workflows/ios-tests.yml",
+        "looper/agents/v1_domains/**",
+        "looper/agents/api_v1.py",
+        "looper/agents/http_server.py",
+        "looper/agents/broadcast.py",
     ]
     runner_input = on_block["workflow_dispatch"]["inputs"]["runner"]
     assert runner_input["options"] == ["auto", "hosted", "mac-looper"]
@@ -308,6 +312,7 @@ def test_busy_unhealthy_or_api_error_falls_back_to_hosted() -> None:
     [
         (["mobile/ios/LooperKit/Sources/LooperStore.swift"], False),
         (["mobile/ios/LooperKit/Tests/LooperAPIClientTests.swift", "mobile/ios/README.md"], False),
+        (["looper/agents/v1_domains/dashboard.py", "looper/agents/api_v1.py"], False),
         (["mobile/ios/LooperApp/LooperApp.swift"], True),
         (["mobile/ios/LooperShareExtension/ShareViewController.swift"], True),
         (["mobile/ios/LooperWidgetsExtension/LooperWidgets.swift"], True),

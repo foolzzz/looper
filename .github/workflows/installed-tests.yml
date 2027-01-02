@@ -33,6 +33,7 @@ jobs:
     env:
       LOOPER_TEST_DATABASE_URL: postgresql://postgres:postgres@localhost:5432/postgres
       LOOPER_TEST_INSTALLED_DSH: '1'
+      LOOPER_REQUIRE_BROWSER_TESTS: '1'
     steps:
       - name: Increase PostgreSQL lock capacity
         run: |
@@ -95,6 +96,13 @@ jobs:
       - uses: ./.github/actions/prepare-bubblewrap
       - name: Run installed tests against local stand-ins
         run: timeout 1800 uv run --no-sync python -m pytest -q -n auto -m installed -rs --durations=25 --junitxml=installed-results.xml
+      - name: Verify required browser tests and write verification manifest
+        run: |
+          python3 scripts/release/check_installed_tests.py verify-report \
+            --junit installed-results.xml \
+            --manifest-out installed-verification.json \
+            --head-sha "$(git rev-parse HEAD)" \
+            --tree-sha "$(git rev-parse 'HEAD^{tree}')"
       - name: Report unverified paths
         if: always()
         shell: python
@@ -122,4 +130,6 @@ jobs:
         if: always()
         with:
           name: installed-test-results
-          path: installed-results.xml
+          path: |
+            installed-results.xml
+            installed-verification.json
