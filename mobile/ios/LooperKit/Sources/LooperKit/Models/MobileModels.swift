@@ -3939,6 +3939,17 @@ public struct LiveWorkerReadResponse: Codable, Sendable, Equatable {
     }
 }
 
+/// Valid `kind` values accepted by `POST /api/v1/live_workers/send`.
+public enum LiveWorkerMessageKind: String, Codable, Sendable, Equatable, CaseIterable {
+    case instruct
+    case question
+    case answer
+    case status
+    case review
+    case fastFix = "fast_fix"
+    case room
+}
+
 /// Request body for `POST /api/v1/live_workers/send`.
 public struct LiveWorkerSendRequest: Codable, Sendable, Equatable {
     public let taskId: String

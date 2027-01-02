@@ -536,22 +536,50 @@ public enum ServerRealtimeEvent: Sendable, Equatable {
     case taskBoardUpdated(TaskBoardUpdatedEvent)
     case unknown(String)
 
+    private struct EnvelopeTypeDTO: Decodable {
+        let type: String?
+        let event_id: String?
+    }
+
     public static func decode(from sseEvent: SSEEvent) -> ServerRealtimeEvent {
-        struct EnvelopeTypeDTO: Decodable {
-            let type: String?
-            let event_id: String?
-        }
-
         let envelope = try? sseEvent.decodeJSON(EnvelopeTypeDTO.self)
-        let topic: String
-        if !sseEvent.event.isEmpty && sseEvent.event != "message" {
-            topic = sseEvent.event
-        } else if let jsonType = envelope?.type?.trimmingCharacters(in: .whitespacesAndNewlines), !jsonType.isEmpty {
-            topic = jsonType
-        } else {
-            topic = sseEvent.event
+        let outerEvent = sseEvent.event.trimmingCharacters(in: .whitespacesAndNewlines)
+        let innerType = envelope?.type?.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        // `/api/mobile/events` wraps every replayed and live frame in `event: activity`,
+        // placing the actual topic inside the JSON `type` field. Unwrap known business
+        // topics while preserving `.activity` fallback for generic activity frames.
+        if outerEvent == "activity" {
+            if let innerType, !innerType.isEmpty, innerType != "activity",
+               let decoded = decodeKnownTopic(innerType, from: sseEvent, envelope: envelope) {
+                return decoded
+            }
+            return .activity
         }
 
+        let topic: String
+        if !outerEvent.isEmpty && outerEvent != "message" {
+            topic = outerEvent
+        } else if let innerType, !innerType.isEmpty {
+            topic = innerType
+        } else {
+            topic = outerEvent
+        }
+
+        if topic == "activity" {
+            return .activity
+        }
+        if let decoded = decodeKnownTopic(topic, from: sseEvent, envelope: envelope) {
+            return decoded
+        }
+        return .unknown(topic)
+    }
+
+    private static func decodeKnownTopic(
+        _ topic: String,
+        from sseEvent: SSEEvent,
+        envelope: EnvelopeTypeDTO?
+    ) -> ServerRealtimeEvent? {
         switch topic {
         case "connected":
             return .connected(eventId: envelope?.event_id ?? sseEvent.id)
@@ -584,8 +612,6 @@ public enum ServerRealtimeEvent: Sendable, Equatable {
             return .scheduleChanged
         case "system.changed":
             return .systemChanged
-        case "activity":
-            return .activity
         case "work_item.updated":
             let decoded = (try? sseEvent.decodeJSON(WorkItemUpdatedEvent.self)) ?? WorkItemUpdatedEvent()
             return .workItemUpdated(decoded)
@@ -608,7 +634,7 @@ public enum ServerRealtimeEvent: Sendable, Equatable {
             let decoded = sseEvent.decodeTaskBoardUpdatedEvent() ?? TaskBoardUpdatedEvent()
             return .taskBoardUpdated(decoded)
         default:
-            return .unknown(topic)
+            return nil
         }
     }
 }

@@ -1118,7 +1118,7 @@ struct TaskWorkspaceDetailView: View {
     }
 
     private func submitDetailNeedsYou(action: TaskBoardNeedsYouAction, option: TaskBoardNeedsYouOption) async {
-        guard !isReadOnly else { return }
+        guard !isReadOnly, action.canSubmitOneTap else { return }
         submittingNeedsYouKey = option.key
         needsYouFeedbackError = nil
         LooperHaptics.impactMedium()
@@ -3418,7 +3418,7 @@ struct LiveWorkerDetailSheet: View {
                     taskId: worker.taskId,
                     to: worker.seatKey,
                     body: trimmed,
-                    kind: nil,
+                    kind: LiveWorkerMessageKind.instruct.rawValue,
                     delivery: interrupt ? "interrupt" : "steer",
                     interrupt: interrupt,
                     keepOpen: nil
